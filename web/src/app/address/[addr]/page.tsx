@@ -23,6 +23,7 @@ export default function AddressPage({ params }: { params: Promise<{ addr: string
 
   const [txs, setTxs] = useState<any[]>([]);
   const [utxos, setUtxos] = useState<any[]>([]);
+  const [utxoTotal, setUtxoTotal] = useState<number | null>(null);
   const [tokens, setTokens] = useState<any[]>([]);
   const [loadingTab, setLoadingTab] = useState(false);
   const [note, setNote] = useState<string>('');
@@ -43,8 +44,9 @@ export default function AddressPage({ params }: { params: Promise<{ addr: string
           const r = await api.addressTxs(addr, { limit: 100 });
           setTxs(r.items);
         } else if (tab === 'utxos' && utxos.length === 0) {
-          const r = await api.addressUtxos(addr);
+          const r = await api.addressUtxos(addr, { limit: 100 });
           setUtxos(r.items);
+          setUtxoTotal(typeof r.total === 'number' ? r.total : null);
         } else if (tab === 'tokens' && tokens.length === 0) {
           const r = await api.addressTokens(addr);
           setTokens(r.items);
@@ -192,6 +194,11 @@ export default function AddressPage({ params }: { params: Promise<{ addr: string
                   <span className="text-[var(--color-gold)]">{formatItc(u.value_sats)}</span>
                 </Link>
               ))}
+              {utxoTotal !== null && utxoTotal > utxos.length && (
+                <div className="px-5 py-2.5 text-xs text-[var(--color-text-dim)]">
+                  Showing newest {utxos.length} of {formatNumber(utxoTotal)} unspent outputs
+                </div>
+              )}
             </div>
           )}
           {!loadingTab && tab === 'tokens' && (

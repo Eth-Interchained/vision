@@ -15,7 +15,7 @@ from ..models.address import (
     AddressTx,
     AddressUtxo,
 )
-from ..sqlite_store import Keys, get_db as get_redis
+from ..sqlite_store import Keys, StoreTimeout, get_db as get_redis
 from ..rpc.client import get_rpc
 from ..rpc.tokens import TokenRPC
 from ..utils.address import address_to_script_hash, is_valid_address
@@ -39,6 +39,21 @@ _electrumx_blocked_until: float = 0.0
 
 async def _electrumx_safe(coro):
     return await asyncio.wait_for(coro, timeout=_ELECTRUMX_ROUTE_TIMEOUT)
+
+
+def _store_timeout_http(e: StoreTimeout) -> HTTPException:
+    """Turn a store-level timeout into an honest 503 instead of a silent hang.
+
+    The store cannot distinguish a genuinely huge working set (mega-address)
+    from cold caches or disk contention — name all of them."""
+    return HTTPException(
+        503,
+        detail=(
+            f"Address query exceeded its time budget ({e}). Possible causes: "
+            "very large address history/UTXO set, cold page cache, or disk "
+            "contention. Retry, or narrow the request with limit/offset."
+        ),
+    )
 
 
 async def _label_for(address: str) -> Optional[dict]:
@@ -96,9 +111,16 @@ async def address_stats(addr: str):
     label_info = await _label_for(addr)
 
     # Local index — authoritative, always serves something even if 0.
-    confirmed, _received = await db.address_balance(addr)
-    tx_count = await db.address_tx_count(addr)
-    first_h, last_h = await db.address_first_last_height(addr)
+    # The three aggregates are independent reads — run them in parallel on
+    # the read pool instead of paying their latencies back-to-back.
+    try:
+        (confirmed, _received), tx_count, (first_h, last_h) = await asyncio.gather(
+            db.address_balance(addr),
+            db.address_tx_count(addr),
+            db.address_first_last_height(addr),
+        )
+    except StoreTimeout as e:
+        raise _store_timeout_http(e)
 
     # Mempool top-up via ElectrumX. Cheap to try, harmless to skip.
     unconfirmed = await _try_unconfirmed_balance(addr)
@@ -125,8 +147,13 @@ async def address_txs(addr: str, limit: int = Query(50, ge=1, le=500), offset: i
         raise HTTPException(400, "Invalid address format")
 
     db = get_redis()
-    rows = await db.address_txs(addr, limit=limit, offset=offset)
-    total = await db.address_tx_count(addr)
+    try:
+        rows, total = await asyncio.gather(
+            db.address_txs(addr, limit=limit, offset=offset),
+            db.address_tx_count(addr),
+        )
+    except StoreTimeout as e:
+        raise _store_timeout_http(e)
 
     items = [
         AddressTx(
@@ -153,11 +180,20 @@ async def address_txs(addr: str, limit: int = Query(50, ge=1, le=500), offset: i
 
 
 @router.get("/address/{addr}/utxos")
-async def address_utxos(addr: str):
+async def address_utxos(addr: str, limit: int = Query(100, ge=1, le=500), offset: int = 0):
+    """Paginated UTXO listing. Previously unbounded — the governance wallet
+    holds hundreds of thousands of coinbase outputs, and dumping them all in
+    one response was the page-level hang."""
     if not is_valid_address(addr):
         raise HTTPException(400, "Invalid address format")
     db = get_redis()
-    rows = await db.address_utxos(addr)
+    try:
+        rows, total = await asyncio.gather(
+            db.address_utxos(addr, limit=limit, offset=offset),
+            db.address_utxo_count(addr),
+        )
+    except StoreTimeout as e:
+        raise _store_timeout_http(e)
     items = [
         AddressUtxo(
             txid=r["txid"],
@@ -169,7 +205,9 @@ async def address_utxos(addr: str):
     ]
     return {
         "items": items,
-        "total": len(items),
+        "total": total,
+        "offset": offset,
+        "limit": limit,
         "electrumx_available": True,
         "index": await _index_status(),
     }

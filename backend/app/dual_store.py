@@ -268,8 +268,11 @@ class DualStore:
     async def address_txs(self, *args, **kwargs) -> list:
         return await self._sq.address_txs(*args, **kwargs)
 
-    async def address_utxos(self, address: str) -> list:
-        return await self._sq.address_utxos(address)
+    async def address_utxos(self, *args, **kwargs) -> list:
+        return await self._sq.address_utxos(*args, **kwargs)
+
+    async def address_utxo_count(self, address: str) -> int:
+        return await self._sq.address_utxo_count(address)
 
     async def address_index_rollback(self, from_height: int) -> None:
         return await self._sq.address_index_rollback(from_height)

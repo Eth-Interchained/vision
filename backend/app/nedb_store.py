@@ -482,6 +482,9 @@ class NedbStore:
     async def address_utxos(self, *args, **kwargs):
         raise _not_implemented("address_utxos")
 
+    async def address_utxo_count(self, *args, **kwargs):
+        raise _not_implemented("address_utxo_count")
+
     async def address_index_rollback(self, *args, **kwargs):
         raise _not_implemented("address_index_rollback")
 

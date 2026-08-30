@@ -19,7 +19,7 @@ from . import nedb_store
 from .dual_store import DualStore, set_dual_store_instance
 from .sqlite_store import (
     close_address_index_writer, close_db,
-    init_address_index_writer, init_db,
+    init_address_index_writer, init_db, init_read_pool,
     get_db as _get_sqlite_db,
     set_store_override,
 )
@@ -76,6 +76,16 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error("init_db failed at startup: %s", e, exc_info=True)
         raise
+
+    # Open the read-only connection pool up front. Heavy address reads run
+    # here so they can never park the shared connection's single aiosqlite
+    # worker thread and stall every other request. Building it lazily on the
+    # first request would charge that visitor ~300ms of setup.
+    try:
+        await init_read_pool()
+    except Exception as e:
+        # Non-fatal: reads fall back to lazy pool creation on first use.
+        logger.error("read pool init failed (will retry lazily): %s", e, exc_info=True)
 
     # ── DualStore: writes to SQLite (sync) + nedbd (fire-and-forget) ─────
     # Reads prefer nedbd (sticky), fall back to SQLite.
