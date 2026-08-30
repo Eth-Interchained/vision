@@ -18,9 +18,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import random
 import sqlite3
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, List, Optional, Sequence, Tuple, Union
 
@@ -32,6 +34,113 @@ logger = logging.getLogger(__name__)
 
 _db: Optional[aiosqlite.Connection] = None
 _lock = asyncio.Lock()
+
+
+class StoreTimeout(Exception):
+    """A read query exceeded its time budget and was interrupted.
+
+    Raised instead of hanging forever so routes can return an honest 503.
+    Possible causes the caller cannot distinguish: a genuinely huge
+    working set (mega-address), a cold page cache, or disk contention."""
+
+
+# ── Read connection pool ──────────────────────────────────────────────────────
+# WHY: aiosqlite funnels every operation on a connection through ONE background
+# thread. With a single shared connection, one heavy read (e.g. the governance
+# wallet's 777k-tx history) parks that thread for tens of seconds and EVERY
+# other request — including the rate-limit middleware's incr() — queues behind
+# it. The whole API appears frozen. WAL mode supports many concurrent readers,
+# so heavy reads go through this dedicated pool of read-only connections while
+# writers keep the shared connection + write lock.
+_READ_POOL: Optional[asyncio.Queue] = None
+_READ_POOL_LOCK = asyncio.Lock()
+_READ_POOL_SIZE = max(1, int(os.environ.get("VISION_READ_POOL", "4")))
+# Per-query budget for heavy address reads. On expiry the query is
+# interrupted (sqlite3 interrupt is thread-safe) and StoreTimeout raised.
+_READ_QUERY_TIMEOUT = float(os.environ.get("VISION_ADDRESS_QUERY_TIMEOUT", "30"))
+
+
+async def _ensure_read_pool() -> asyncio.Queue:
+    global _READ_POOL
+    if _READ_POOL is not None:
+        return _READ_POOL
+    async with _READ_POOL_LOCK:
+        if _READ_POOL is not None:
+            return _READ_POOL
+        # Main connection first — guarantees schema exists before readers open.
+        await _ensure_db()
+        pool: asyncio.Queue = asyncio.Queue()
+        db_path = Path(settings.SQLITE_DB_PATH)
+        for _ in range(_READ_POOL_SIZE):
+            conn = await aiosqlite.connect(str(db_path), timeout=60, isolation_level=None)
+            await conn.execute("PRAGMA busy_timeout=60000")
+            await conn.execute("PRAGMA query_only=ON")   # readers can never write
+            await conn.execute("PRAGMA cache_size=-8000")
+            pool.put_nowait(conn)
+        logger.info("SQLite read pool ready: %d connections", _READ_POOL_SIZE)
+        _READ_POOL = pool
+    return _READ_POOL
+
+
+async def init_read_pool() -> None:
+    """Eagerly open the read pool during startup (see lifespan in main.py)."""
+    await _ensure_read_pool()
+
+
+@asynccontextmanager
+async def _read_conn():
+    pool = await _ensure_read_pool()
+    conn = await pool.get()
+    try:
+        yield conn
+    finally:
+        pool.put_nowait(conn)
+
+
+async def _timed(conn: aiosqlite.Connection, coro, what: str):
+    """Run a pooled read with a hard time budget.
+
+    On timeout the underlying sqlite query is interrupted so the pooled
+    connection comes back usable instead of grinding on."""
+    try:
+        return await asyncio.wait_for(coro, timeout=_READ_QUERY_TIMEOUT)
+    except asyncio.TimeoutError:
+        try:
+            # aiosqlite doesn't expose interrupt(); the raw sqlite3 connection
+            # does, and sqlite3_interrupt is documented thread-safe.
+            conn._conn.interrupt()  # type: ignore[attr-defined]
+        except Exception as e:
+            logger.error("read interrupt failed for %s: %s", what, e)
+        logger.warning("read query timed out after %.0fs: %s", _READ_QUERY_TIMEOUT, what)
+        raise StoreTimeout(f"{what} exceeded {_READ_QUERY_TIMEOUT:.0f}s")
+
+
+# ── Small TTL cache for expensive per-address aggregates ────────────────────
+# COUNT(DISTINCT txid) / SUM(value) over a mega-address costs seconds even on
+# a pooled reader. Explorer semantics tolerate 30s staleness; each new page
+# load of the same address must not re-pay the full scan.
+_ADDR_CACHE: dict = {}
+_ADDR_CACHE_TTL = float(os.environ.get("VISION_ADDR_CACHE_TTL", "30"))
+_ADDR_CACHE_MAX = 4096
+
+
+def _cache_get(kind: str, address: str):
+    hit = _ADDR_CACHE.get((kind, address))
+    if hit is None:
+        return None
+    ts, value = hit
+    if time.monotonic() - ts > _ADDR_CACHE_TTL:
+        _ADDR_CACHE.pop((kind, address), None)
+        return None
+    return value
+
+
+def _cache_put(kind: str, address: str, value) -> None:
+    if len(_ADDR_CACHE) >= _ADDR_CACHE_MAX:
+        # Drop the oldest ~25% — cheap, avoids unbounded growth.
+        for k in sorted(_ADDR_CACHE, key=lambda k: _ADDR_CACHE[k][0])[: _ADDR_CACHE_MAX // 4]:
+            _ADDR_CACHE.pop(k, None)
+    _ADDR_CACHE[(kind, address)] = (time.monotonic(), value)
 
 # ── Write coordinator ─────────────────────────────────────────────────────────
 # All SQLite mutations — both on the shared KV connection and on the dedicated
@@ -156,6 +265,10 @@ CREATE INDEX IF NOT EXISTS idx_zsets_score ON zsets(name, score);
 CREATE INDEX IF NOT EXISTS idx_utxos_address ON utxos(address);
 CREATE INDEX IF NOT EXISTS idx_utxos_height ON utxos(height);
 CREATE INDEX IF NOT EXISTS idx_addrtx_addr_height ON address_txs(address, height DESC);
+-- Streaming history pagination: lets ORDER BY (height DESC, txid) read straight
+-- off the index with NO sort step, so LIMIT-bounded page reads touch only a few
+-- hundred index entries even on a 777k-tx address. One-time build on startup.
+CREATE INDEX IF NOT EXISTS idx_addrtx_addr_height_txid ON address_txs(address, height DESC, txid);
 CREATE INDEX IF NOT EXISTS idx_addrtx_height ON address_txs(height);
 
 -- ── Pool Operator Snapshot Rewards ─────────────────────────────────────────
@@ -523,82 +636,178 @@ class SQLiteStore:
         await self._conn.commit()
 
     async def address_balance(self, address: str) -> Tuple[int, int]:
-        """Return (confirmed_balance_sats, total_received_sats) for address."""
-        async with self._conn.execute(
-            "SELECT COALESCE(SUM(value), 0) FROM utxos WHERE address = ?",
-            (address,),
-        ) as cur:
-            row = await cur.fetchone()
-        balance = int(row[0] or 0)
-        async with self._conn.execute(
-            "SELECT COALESCE(SUM(value), 0) FROM address_txs WHERE address = ? AND direction = 'in'",
-            (address,),
-        ) as cur:
-            row = await cur.fetchone()
-        received = int(row[0] or 0)
-        return balance, received
+        """Return (confirmed_balance_sats, total_received_sats) for address.
+
+        Runs on the read pool (never blocks other requests) with a 30s TTL
+        cache — a mega-address SUM over hundreds of thousands of rows costs
+        seconds and must not be re-paid on every page load."""
+        cached = _cache_get("balance", address)
+        if cached is not None:
+            return cached
+
+        async def _q(conn):
+            async with conn.execute(
+                "SELECT COALESCE(SUM(value), 0) FROM utxos WHERE address = ?",
+                (address,),
+            ) as cur:
+                row = await cur.fetchone()
+            balance = int(row[0] or 0)
+            async with conn.execute(
+                "SELECT COALESCE(SUM(value), 0) FROM address_txs WHERE address = ? AND direction = 'in'",
+                (address,),
+            ) as cur:
+                row = await cur.fetchone()
+            return balance, int(row[0] or 0)
+
+        async with _read_conn() as conn:
+            result = await _timed(conn, _q(conn), f"address_balance({address})")
+        _cache_put("balance", address, result)
+        return result
 
     async def address_tx_count(self, address: str) -> int:
-        """Distinct txids touching this address (in or out)."""
-        async with self._conn.execute(
-            "SELECT COUNT(DISTINCT txid) FROM address_txs WHERE address = ?",
-            (address,),
-        ) as cur:
-            row = await cur.fetchone()
-        return int(row[0] or 0)
+        """Distinct txids touching this address (in or out). Pooled + cached."""
+        cached = _cache_get("tx_count", address)
+        if cached is not None:
+            return cached
+
+        async def _q(conn):
+            async with conn.execute(
+                "SELECT COUNT(DISTINCT txid) FROM address_txs WHERE address = ?",
+                (address,),
+            ) as cur:
+                row = await cur.fetchone()
+            return int(row[0] or 0)
+
+        async with _read_conn() as conn:
+            result = await _timed(conn, _q(conn), f"address_tx_count({address})")
+        _cache_put("tx_count", address, result)
+        return result
 
     async def address_first_last_height(self, address: str) -> Tuple[Optional[int], Optional[int]]:
-        async with self._conn.execute(
-            "SELECT MIN(height), MAX(height) FROM address_txs WHERE address = ?",
-            (address,),
-        ) as cur:
-            row = await cur.fetchone()
-        if not row or row[0] is None:
-            return None, None
-        return int(row[0]), int(row[1])
+        async def _q(conn):
+            async with conn.execute(
+                "SELECT MIN(height), MAX(height) FROM address_txs WHERE address = ?",
+                (address,),
+            ) as cur:
+                row = await cur.fetchone()
+            if not row or row[0] is None:
+                return None, None
+            return int(row[0]), int(row[1])
+
+        async with _read_conn() as conn:
+            return await _timed(conn, _q(conn), f"address_first_last_height({address})")
 
     async def address_txs(
         self, address: str, limit: int = 50, offset: int = 0
     ) -> List[dict]:
-        """Most-recent-first list of {txid, height, block_time, in_value, out_value}."""
-        async with self._conn.execute(
-            """
-            SELECT txid,
-                   MAX(height) AS h,
-                   MAX(block_time) AS bt,
-                   COALESCE(SUM(CASE WHEN direction = 'in'  THEN value END), 0),
-                   COALESCE(SUM(CASE WHEN direction = 'out' THEN value END), 0)
-              FROM address_txs
-             WHERE address = ?
-             GROUP BY txid
-             ORDER BY h DESC, txid
-             LIMIT ? OFFSET ?
-            """,
-            (address, limit, offset),
-        ) as cur:
-            rows = await cur.fetchall()
-        return [
-            {
-                "txid": r[0],
-                "height": r[1],
-                "block_time": r[2],
-                "in_sats": int(r[3] or 0),
-                "out_sats": int(r[4] or 0),
-            }
-            for r in rows
-        ]
+        """Most-recent-first list of {txid, height, block_time, in_sats, out_sats}.
 
-    async def address_utxos(self, address: str) -> List[dict]:
-        async with self._conn.execute(
+        WHY NOT ``GROUP BY txid ... LIMIT ?``: SQLite must materialise and
+        sort EVERY group for the address before applying LIMIT — for the
+        governance wallet that is a full pass over ~1.5M rows per page load.
+        Instead we stream rows in (height DESC, txid) index order and fold
+        consecutive rows of the same txid. A txid confirms at exactly one
+        height, so its rows are adjacent in this ordering — page 1 of a
+        777k-tx address touches a few hundred rows instead of all of them.
+        Deep offsets scan proportionally to offset (bounded by the query
+        timeout), matching how the UI actually pages."""
+
+        async def _q(conn):
+            out: List[dict] = []
+            skipped = 0
+            cur_txid = None
+            cur_row: Optional[dict] = None
+
+            def _flush():
+                nonlocal cur_row, skipped
+                if cur_row is None:
+                    return False
+                if skipped < offset:
+                    skipped += 1
+                    cur_row = None
+                    return False
+                out.append(cur_row)
+                cur_row = None
+                return len(out) >= limit
+
+            async with conn.execute(
+                "SELECT txid, height, block_time, direction, value "
+                "  FROM address_txs WHERE address = ? "
+                " ORDER BY height DESC, txid",
+                (address,),
+            ) as cur:
+                async for r in cur:
+                    txid, height, bt, direction, value = r
+                    if txid != cur_txid:
+                        if _flush():
+                            return out
+                        cur_txid = txid
+                        cur_row = {
+                            "txid": txid,
+                            "height": int(height),
+                            "block_time": bt,
+                            "in_sats": 0,
+                            "out_sats": 0,
+                        }
+                    if cur_row is not None:
+                        key = "in_sats" if direction == "in" else "out_sats"
+                        cur_row[key] += int(value or 0)
+            _flush()
+            return out
+
+        async with _read_conn() as conn:
+            return await _timed(
+                conn, _q(conn), f"address_txs({address}, limit={limit}, offset={offset})"
+            )
+
+    async def address_utxo_count(self, address: str) -> int:
+        """Total UTXO rows for this address. Pooled + cached."""
+        cached = _cache_get("utxo_count", address)
+        if cached is not None:
+            return cached
+
+        async def _q(conn):
+            async with conn.execute(
+                "SELECT COUNT(*) FROM utxos WHERE address = ?", (address,)
+            ) as cur:
+                row = await cur.fetchone()
+            return int(row[0] or 0)
+
+        async with _read_conn() as conn:
+            result = await _timed(conn, _q(conn), f"address_utxo_count({address})")
+        _cache_put("utxo_count", address, result)
+        return result
+
+    async def address_utxos(
+        self, address: str, limit: Optional[int] = None, offset: int = 0
+    ) -> List[dict]:
+        """UTXOs for an address, newest first.
+
+        ``limit=None`` preserves the legacy full dump for internal callers,
+        but routes must ALWAYS pass a limit — the governance wallet holds
+        hundreds of thousands of coinbase outputs and an unbounded dump is
+        exactly the hang this fixes."""
+        sql = (
             "SELECT txid, vout, value, height FROM utxos "
-            "WHERE address = ? ORDER BY height DESC, txid",
-            (address,),
-        ) as cur:
-            rows = await cur.fetchall()
-        return [
-            {"txid": r[0], "vout": int(r[1]), "value_sats": int(r[2]), "height": int(r[3])}
-            for r in rows
-        ]
+            "WHERE address = ? ORDER BY height DESC, txid"
+        )
+        params: tuple = (address,)
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params = (address, limit, offset)
+
+        async def _q(conn):
+            async with conn.execute(sql, params) as cur:
+                rows = await cur.fetchall()
+            return [
+                {"txid": r[0], "vout": int(r[1]), "value_sats": int(r[2]), "height": int(r[3])}
+                for r in rows
+            ]
+
+        async with _read_conn() as conn:
+            return await _timed(
+                conn, _q(conn), f"address_utxos({address}, limit={limit}, offset={offset})"
+            )
 
     async def address_index_rollback(self, from_height: int) -> None:
         """Drop everything strictly above ``from_height`` so the indexer
@@ -1418,9 +1627,13 @@ class _LazyStore(SQLiteStore):
         await self._ensure()
         return await super().address_txs(address, limit=limit, offset=offset)
 
-    async def address_utxos(self, address):
+    async def address_utxos(self, address, limit=None, offset=0):
         await self._ensure()
-        return await super().address_utxos(address)
+        return await super().address_utxos(address, limit=limit, offset=offset)
+
+    async def address_utxo_count(self, address):
+        await self._ensure()
+        return await super().address_utxo_count(address)
 
     async def address_index_rollback(self, from_height):
         await self._ensure()
@@ -1560,7 +1773,14 @@ async def init_db() -> SQLiteStore:
 
 async def close_db() -> None:
     """Close the database (call during lifespan shutdown)."""
-    global _db
+    global _db, _READ_POOL
+    if _READ_POOL is not None:
+        pool, _READ_POOL = _READ_POOL, None
+        while not pool.empty():
+            try:
+                await pool.get_nowait().close()
+            except Exception as e:
+                logger.warning("read-pool connection close failed: %s", e)
     if _db is not None:
         await _db.close()
         _db = None

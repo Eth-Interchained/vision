@@ -97,7 +97,12 @@ export const api = {
     if (opts?.offset) p.set('offset', String(opts.offset));
     return request<any>(`/address/${addr}/txs${p.toString() ? `?${p}` : ''}`);
   },
-  addressUtxos: (addr: string) => request<any>(`/address/${addr}/utxos`),
+  addressUtxos: (addr: string, opts?: { limit?: number; offset?: number }) => {
+    const p = new URLSearchParams();
+    if (opts?.limit) p.set('limit', String(opts.limit));
+    if (opts?.offset) p.set('offset', String(opts.offset));
+    return request<any>(`/address/${addr}/utxos${p.toString() ? `?${p}` : ''}`);
+  },
   addressTokens: (addr: string) => request<any>(`/address/${addr}/tokens`),
   mempoolSummary: () => request<any>('/mempool/summary'),
   mempoolTxs: (limit = 50) => request<any>(`/mempool/txs?limit=${limit}`),
